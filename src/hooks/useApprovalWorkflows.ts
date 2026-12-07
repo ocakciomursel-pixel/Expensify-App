@@ -5,6 +5,7 @@
 import type {LocaleContextProps} from '@components/LocaleContextProvider';
 
 import {isControlPolicy} from '@libs/PolicyUtils';
+import {isHRBasicMode} from '@libs/merge/HRUtils';
 import {filterRulesForPolicy, getApprovalWorkflowRulesForPolicy} from '@libs/RuleUtils';
 import {
     convertApprovalWorkflowRulesToWorkflows,
@@ -98,7 +99,9 @@ type UseApprovalWorkflowsResult = {
 function useApprovalWorkflows(policy: OnyxEntry<Policy>): UseApprovalWorkflowsResult {
     const policyID = policy?.id;
     const {localeCompare} = useLocalize();
-    const shouldUseRules = useShouldUseApprovalWorkflowRules();
+    const hasApprovalWorkflowRulesBeta = useShouldUseApprovalWorkflowRules();
+    // HR Basic owns routing, so a pending or failed custom rule must not dim or error its read-only workflow.
+    const shouldUseRules = hasApprovalWorkflowRulesBeta && !isHRBasicMode(policy);
     const {login: currentUserLogin = ''} = useCurrentUserPersonalDetails();
     const {rulesCollection, approvalWorkflowRules} = usePolicyApprovalWorkflowRules(policyID);
 

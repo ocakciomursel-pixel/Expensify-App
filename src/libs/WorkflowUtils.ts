@@ -30,7 +30,7 @@ import {Str} from 'expensify-common';
 import type {ApprovalWorkflowRulesDiff} from './RuleUtils';
 
 import {isBankAccountPartiallySetup} from './BankAccountUtils';
-import {getConnectedHRProvider, getHRAdvancedModeFinalApprover, getHRFinalApprover, isAnyHRConnected, isHRAdvancedMode, isAnyHRReadOnlyWorkflowMode} from './merge/HRUtils';
+import {getConnectedHRProvider, getHRAdvancedModeFinalApprover, getHRFinalApprover, isAnyHRConnected, isHRAdvancedMode, isAnyHRReadOnlyWorkflowMode, isHRBasicMode} from './merge/HRUtils';
 import {getConnectedATSProvider, isAnyRecruitingReadOnlyWorkflowMode} from './merge/RecruitingUtils';
 import {rand64} from './NumberUtils';
 import {
@@ -681,8 +681,28 @@ function findFirstNonExpensifyApprover(employees: PolicyEmployeeList, startEmail
     return undefined;
 }
 
+/** Keep the existing member and approver metadata builders, but replace routes that HR Basic no longer enforces. */
+function getPolicyWithHRBasicApprovalRouting(policy: OnyxEntry<Policy>): OnyxEntry<Policy> {
+    if (!policy || !isHRBasicMode(policy)) {
+        return policy;
+    }
+
+    const finalApprover = getHRFinalApprover(policy) ?? getDefaultApprover(policy);
+    const employeeList: PolicyEmployeeList = {};
+    for (const [email, employee] of Object.entries(policy.employeeList ?? {})) {
+        if (!employee) {
+            continue;
+        }
+        employeeList[email] = {...employee, submitsTo: finalApprover, forwardsTo: undefined, overLimitForwardsTo: undefined, approvalLimit: undefined};
+    }
+
+    // This is a display projection; the HR sync still owns the persisted employee routing.
+    return {...policy, employeeList};
+}
+
 /** Convert a list of policy employees to a list of approval workflows */
-function convertPolicyEmployeesToApprovalWorkflows({policy, personalDetails, firstApprover, localeCompare, currentUserLogin}: PolicyConversionParams): PolicyConversionResult {
+function convertPolicyEmployeesToApprovalWorkflows({policy: originalPolicy, personalDetails, firstApprover, localeCompare, currentUserLogin}: PolicyConversionParams): PolicyConversionResult {
+    const policy = getPolicyWithHRBasicApprovalRouting(originalPolicy);
     const employees = policy?.employeeList ?? {};
     const defaultApprover = getHRFinalApprover(policy) ?? getDefaultApprover(policy);
     const approvalWorkflows: Record<string, ApprovalWorkflow> = {};
@@ -2543,15 +2563,16 @@ type WorkflowGroup = {
  * rules don't cover.
  */
 function convertApprovalWorkflowRulesToWorkflows({
-    policy,
+    policy: originalPolicy,
     personalDetails,
     firstApprover,
     localeCompare,
     currentUserLogin,
     rules: rulesParam,
 }: PolicyConversionParams): PolicyConversionResult {
+    const policy = getPolicyWithHRBasicApprovalRouting(originalPolicy);
     const employees = policy?.employeeList ?? {};
-    const rules = rulesParam ?? {};
+    const rules = isHRBasicMode(policy) ? {} : (rulesParam ?? {});
     const defaultApprover = getHRFinalApprover(policy) ?? getDefaultApprover(policy);
     const shouldFilterOutExpensifyTeam = shouldFilterExpensifyTeam(policy?.owner, currentUserLogin);
     const hrAdvancedModeFinalApproverEmail = getHRAdvancedModeFinalApprover(policy);

@@ -172,6 +172,11 @@ function isHRAdvancedMode(policy?: OnyxEntry<Policy>): boolean {
     );
 }
 
+/** Basic HR routing overrides legacy employee chains and approval workflow rules. */
+function isHRBasicMode(policy?: OnyxEntry<Policy>): boolean {
+    return isAnyHRReadOnlyWorkflowMode(policy) && !isHRAdvancedMode(policy);
+}
+
 /** Returns the finalApprover from whichever HR provider (Gusto, Zenefits, or Merge HR) is currently in advanced (manager) approval mode, or null if none are. */
 function getHRAdvancedModeFinalApprover(policy?: OnyxEntry<Policy>): string | null {
     if (policy?.connections?.gusto?.config?.approvalMode === CONST.GUSTO.APPROVAL_MODE.MANAGER) {
@@ -230,6 +235,7 @@ export {
     isAnyHRReadOnlyWorkflowMode,
     isGustoConnected,
     isHRAdvancedMode,
+    isHRBasicMode,
     isMergeHRCompleteSetupNeeded,
     isZenefitsConnected,
     shouldShowHRConnectionError,

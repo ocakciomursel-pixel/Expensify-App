@@ -4,6 +4,8 @@ import OnyxListItemProvider from '@components/OnyxListItemProvider';
 
 import useApprovalWorkflows from '@hooks/useApprovalWorkflows';
 
+import {convertApprovalWorkflowRulesToWorkflows, convertPolicyEmployeesToApprovalWorkflows} from '@libs/WorkflowUtils';
+
 import CONST from '@src/CONST';
 import ONYXKEYS from '@src/ONYXKEYS';
 import type {Policy} from '@src/types/onyx';
@@ -13,12 +15,15 @@ import React from 'react';
 import Onyx from 'react-native-onyx';
 
 import createRandomPolicy from '../utils/collections/policies';
+import createMock from '../utils/createMock';
+import {localeCompare} from '../utils/TestHelper';
 import waitForBatchedUpdates from '../utils/waitForBatchedUpdates';
 
 const POLICY_ID = 'policy123';
 const OWNER_EMAIL = 'owner@mail.com';
 const SUBMITTER_EMAIL = 'submitter@mail.com';
 const APPROVER_EMAIL = 'approver@mail.com';
+const RULE_ERROR_TIMESTAMP = '1';
 
 const buildEmployee = (email: string, submitsTo: string) => ({email, submitsTo, role: CONST.POLICY.ROLE.USER});
 
@@ -44,6 +49,15 @@ const buildPolicy = (policy: Partial<Policy>): Policy => ({
     areWorkflowsEnabled: true,
     ...policy,
 });
+
+const HR_BASIC_CONNECTIONS: Array<[string, NonNullable<Policy['connections']>]> = [
+    ['TriNet', createMock<NonNullable<Policy['connections']>>({zenefits: {config: {approvalMode: CONST.ZENEFITS.APPROVAL_MODE.BASIC, finalApprover: APPROVER_EMAIL}}})],
+    ['Gusto', createMock<NonNullable<Policy['connections']>>({gusto: {config: {approvalMode: CONST.GUSTO.APPROVAL_MODE.BASIC, finalApprover: APPROVER_EMAIL}}})],
+    [
+        'Merge HR',
+        createMock<NonNullable<Policy['connections']>>({[CONST.POLICY.CONNECTIONS.NAME.MERGE_HR]: {config: {approvalMode: CONST.MERGE.APPROVAL_MODE.BASIC, finalApprover: APPROVER_EMAIL}}}),
+    ],
+];
 
 /** Build the index-keyed object shape, the rules API uses for lists */
 const indexMap = <T,>(...values: T[]): Record<string, T> => Object.fromEntries(values.map((value, index) => [String(index), value]));
@@ -96,6 +110,91 @@ describe('useApprovalWorkflows', () => {
         await Onyx.set(ONYXKEYS.SESSION, {email: OWNER_EMAIL, accountID: 1});
         await Onyx.set(ONYXKEYS.BETAS, []);
         await waitForBatchedUpdates();
+    });
+
+    it('does not show custom-rule errors or pending approvers on an HR Basic workflow that already has one card', async () => {
+        // Given an HR Basic workspace with one valid employee workflow and leftover custom rule feedback.
+        await Onyx.set(ONYXKEYS.BETAS, [CONST.BETAS.MULTIPLE_APPROVERS]);
+        await createApprovalWorkflowRules([OWNER_EMAIL, SUBMITTER_EMAIL, APPROVER_EMAIL], APPROVER_EMAIL);
+        await Onyx.merge(`${ONYXKEYS.COLLECTION.RULE}rule1`, {
+            pendingAction: CONST.RED_BRICK_ROAD_PENDING_ACTION.UPDATE,
+            errors: {[RULE_ERROR_TIMESTAMP]: 'The old custom workflow could not be saved'},
+        });
+        const policy = buildPolicy({
+            employeeList: {
+                [OWNER_EMAIL]: buildEmployee(OWNER_EMAIL, APPROVER_EMAIL),
+                [SUBMITTER_EMAIL]: buildEmployee(SUBMITTER_EMAIL, APPROVER_EMAIL),
+                [APPROVER_EMAIL]: buildEmployee(APPROVER_EMAIL, APPROVER_EMAIL),
+            },
+            connections: createMock<NonNullable<Policy['connections']>>({
+                zenefits: {config: {approvalMode: CONST.ZENEFITS.APPROVAL_MODE.BASIC, finalApprover: APPROVER_EMAIL}},
+            }),
+        });
+
+        // When the hook reads the HR-managed workflow, custom rules no longer govern its state.
+        const {result} = await renderApprovalWorkflows(policy);
+
+        // Then even a fix that merely collapses duplicate cards would still need to remove this unrelated feedback.
+        expect(result.current.filteredApprovalWorkflows).toHaveLength(1);
+        expect(result.current.filteredApprovalWorkflows[0].errors).toBeUndefined();
+        expect(result.current.filteredApprovalWorkflows[0].pendingAction).toBeUndefined();
+        expect(result.current.approverPendingActionByMemberEmail).toEqual({});
+        expect(result.current.shouldUseApprovalWorkflowRules).toBe(false);
+    });
+
+    describe.each(HR_BASIC_CONNECTIONS)('%s Basic approval', (_name, connections) => {
+        it.each([false, true])('uses one final approver and preserves employee data when the rules beta is %s', async (hasBeta) => {
+            // Given the reviewer's mock state, including old employee routing after a mode change.
+            await Onyx.set(ONYXKEYS.BETAS, hasBeta ? [CONST.BETAS.MULTIPLE_APPROVERS] : []);
+            const policy = buildPolicy({
+                approvalMode: CONST.POLICY.APPROVAL_MODE.ADVANCED,
+                connections,
+                employeeList: {
+                    [OWNER_EMAIL]: buildEmployee(OWNER_EMAIL, OWNER_EMAIL),
+                    [SUBMITTER_EMAIL]: buildEmployee(SUBMITTER_EMAIL, APPROVER_EMAIL),
+                    [APPROVER_EMAIL]: {...buildEmployee(APPROVER_EMAIL, OWNER_EMAIL), forwardsTo: OWNER_EMAIL},
+                },
+            });
+            const originalEmployees = structuredClone(policy.employeeList);
+
+            // When both direct builders and the hook read HR Basic instead of those legacy routes.
+            const {result, unmount} = await renderApprovalWorkflows(policy);
+            for (const convert of [convertPolicyEmployeesToApprovalWorkflows, convertApprovalWorkflowRulesToWorkflows]) {
+                const converted = convert({policy, personalDetails: {}, localeCompare, rules: {}});
+                expect(converted.approvalWorkflows).toHaveLength(1);
+                expect(converted.approvalWorkflows[0].approvers.map((approver) => approver.email)).toEqual([APPROVER_EMAIL]);
+                expect(converted.approvalWorkflows[0].members.map((member) => member.email).sort()).toEqual(Object.keys(originalEmployees ?? {}).sort());
+            }
+
+            // Then every surface agrees, and no render has changed the HR-owned Onyx object.
+            expect(result.current.filteredApprovalWorkflows).toHaveLength(1);
+            expect(result.current.enforcedApprovalWorkflows[0].members).toHaveLength(3);
+            expect(result.current.filteredApprovalWorkflows[0].approvers).toHaveLength(1);
+            expect(result.current.isAdvanceApproval).toBe(false);
+            expect(result.current.shouldUseApprovalWorkflowRules).toBe(false);
+            expect(policy.employeeList).toEqual(originalEmployees);
+            unmount();
+        });
+    });
+
+    it('keeps failed custom rule feedback when HR uses Custom approval', async () => {
+        // Given a failed rule save on a workspace where Custom mode still delegates routing to rules.
+        await Onyx.set(ONYXKEYS.BETAS, [CONST.BETAS.MULTIPLE_APPROVERS]);
+        await createApprovalWorkflowRules([OWNER_EMAIL, SUBMITTER_EMAIL, APPROVER_EMAIL], APPROVER_EMAIL);
+        const errors = {[RULE_ERROR_TIMESTAMP]: 'The custom workflow could not be saved'};
+        await Onyx.merge(`${ONYXKEYS.COLLECTION.RULE}rule1`, {pendingAction: CONST.RED_BRICK_ROAD_PENDING_ACTION.UPDATE, errors});
+        const policy = buildPolicy({
+            employeeList: DEFAULT_WORKFLOW_EMPLOYEES,
+            connections: createMock<NonNullable<Policy['connections']>>({zenefits: {config: {approvalMode: CONST.ZENEFITS.APPROVAL_MODE.CUSTOM}}}),
+        });
+
+        // When the hook selects the Custom workflow source.
+        const {result} = await renderApprovalWorkflows(policy);
+
+        // Then the Basic fix has not hidden an error on a rule that still owns the routing.
+        expect(result.current.shouldUseApprovalWorkflowRules).toBe(true);
+        expect(result.current.filteredApprovalWorkflows.some((workflow) => workflow.errors?.[RULE_ERROR_TIMESTAMP] === errors[RULE_ERROR_TIMESTAMP])).toBe(true);
+        expect(result.current.approverPendingActionByMemberEmail[SUBMITTER_EMAIL]).toBe(CONST.RED_BRICK_ROAD_PENDING_ACTION.UPDATE);
     });
 
     it('reports an advanced approval for a beta workspace whose custom workflow only exists in the rules, even though approvalMode is stale', async () => {
